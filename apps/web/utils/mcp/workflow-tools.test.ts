@@ -234,7 +234,7 @@ describe("MCP workflow tools", () => {
 
     await manageSenderForMcp({
       userId: "user_1",
-      senderEmail: "news@example.com OR from:boss@example.com",
+      senderEmail: "News <news@example.com>",
       action: "bulk_archive",
       logger,
     });
@@ -244,14 +244,21 @@ describe("MCP workflow tools", () => {
       "account_1",
     );
 
-    await expect(
-      manageSenderForMcp({
-        userId: "user_1",
-        senderEmail: "from:anyone",
-        action: "bulk_archive",
-        logger,
-      }),
-    ).rejects.toThrow("Invalid sender email address");
+    // Input holding more than one address is ambiguous, so it is rejected
+    // rather than reduced to the first one.
+    for (const senderEmail of [
+      "news@example.com OR from:boss@example.com",
+      "from:anyone",
+    ]) {
+      await expect(
+        manageSenderForMcp({
+          userId: "user_1",
+          senderEmail,
+          action: "bulk_archive",
+          logger,
+        }),
+      ).rejects.toThrow("Invalid sender email address");
+    }
     expect(bulkArchiveSenderOrThrow).toHaveBeenCalledTimes(1);
   });
 
