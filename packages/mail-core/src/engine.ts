@@ -223,33 +223,42 @@ export function createMailEngine(input: {
     },
     observeMailbox(query) {
       requestRemoteSearchPages(query, 1);
-      return queries.observe(mailboxQueryKey(query), () =>
-        store.readMailboxView(query).then((result) => ({
-          revision: result.revision,
-          data: { ...result.view, searchStatus: mailboxSearchStatus(query) },
-        })),
+      return queries.observe(
+        mailboxQueryKey(query),
+        () =>
+          store.readMailboxView(query).then((result) => ({
+            revision: result.revision,
+            data: { ...result.view, searchStatus: mailboxSearchStatus(query) },
+          })),
+        query.accountIds,
       );
     },
     observeMailboxCounts(query) {
-      return queries.observe(mailboxCountsQueryKey(query), () =>
-        store.readMailboxCounts(query).then((result) => ({
-          revision: result.revision,
-          data: result.view,
-        })),
+      return queries.observe(
+        mailboxCountsQueryKey(query),
+        () =>
+          store.readMailboxCounts(query).then((result) => ({
+            revision: result.revision,
+            data: result.view,
+          })),
+        query.accountIds,
       );
     },
     observeMailboxWindow(query, options) {
       let pageCount = normalizePageCount(options?.pageCount);
       requestRemoteSearchPages(query, pageCount);
       const key = `mailbox-pages:${runtime.randomId()}`;
-      const handle = queries.observe(key, () =>
-        store.readMailboxWindow(query, pageCount).then((result) => ({
-          revision: {
-            databaseEpoch: `${result.revision.databaseEpoch}:pages:${pageCount}`,
-            sequence: result.revision.sequence,
-          },
-          data: { ...result.view, searchStatus: mailboxSearchStatus(query) },
-        })),
+      const handle = queries.observe(
+        key,
+        () =>
+          store.readMailboxWindow(query, pageCount).then((result) => ({
+            revision: {
+              databaseEpoch: `${result.revision.databaseEpoch}:pages:${pageCount}`,
+              sequence: result.revision.sequence,
+            },
+            data: { ...result.view, searchStatus: mailboxSearchStatus(query) },
+          })),
+        query.accountIds,
       );
       return {
         ...handle,
@@ -268,35 +277,34 @@ export function createMailEngine(input: {
             revision: result.revision,
             data: result.view,
           })),
+        [key.accountId],
+        key.conversationId,
       );
     },
     observeOperation(key) {
-      return queries.observe(
-        `operation:${key.accountId}:${key.operationId}`,
-        async () => {
-          const result = await store.readOperation(key);
-          return {
-            revision: result.revision,
-            data: result.operation ?? {
-              key,
-              status: "failed",
-              authority: "backend",
-              attempts: 0,
-              nextAttemptAtMs: null,
-              error: { code: "not_found", retryable: false },
-            },
-          };
-        },
-      );
+      return queries.observe(`operation:${key.accountId}:${key.operationId}`, async () => {
+        const result = await store.readOperation(key);
+        return {
+          revision: result.revision,
+          data: result.operation ?? {
+            key,
+            status: "failed",
+            authority: "backend",
+            attempts: 0,
+            nextAttemptAtMs: null,
+            error: { code: "not_found", retryable: false },
+          },
+        };
+      }, [key.accountId]);
     },
     async submitMetadata(command) {
       const admission = await store.admitMetadata(command);
-      await queries.refreshAll();
+      await queries.refreshAccount(command.accountId);
       return admission;
     },
     async submitConversations(command) {
       const admission = await store.admitConversations(command);
-      await queries.refreshAll();
+      await queries.refreshAccount(command.accountId);
       return admission;
     },
     saveDraft(inputDraft) {
@@ -310,13 +318,13 @@ export function createMailEngine(input: {
     },
     async submitSend(send) {
       const admission = await store.admitSend(send);
-      await queries.refreshAll();
+      await queries.refreshAccount(send.draft.accountId);
       return admission;
     },
     async cancelOperation(key) {
       const local = await store.cancelOperation(key);
       if (local.status !== "too_late") {
-        await queries.refreshAll();
+        await queries.refreshAccount(key.accountId);
         return local;
       }
       const held = await store.readHeldSend(key);
@@ -327,7 +335,7 @@ export function createMailEngine(input: {
       });
       if (remote.status !== "cancelled") return { status: remote.status };
       const result = await store.cancelHeldSend(key);
-      await queries.refreshAll();
+      await queries.refreshAccount(key.accountId);
       return result;
     },
     async requestSync(accountIds) {
@@ -361,7 +369,7 @@ export function createMailEngine(input: {
       idleCatchUpGates.delete(accountId);
       forgetRemoteSearches(accountId);
       const revision = await store.purgeAccount(accountId);
-      await queries.refreshAll();
+      await queries.refreshAccount(accountId);
       return revision;
     },
     async retainAccounts(accountIds) {
@@ -369,16 +377,18 @@ export function createMailEngine(input: {
       if (accountIds.length === 0) return;
       const retained = new Set(accountIds);
       const accounts = await store.readAccountSyncStates();
-      let purged = false;
+      const purgedAccountIds: string[] = [];
       for (const account of accounts) {
         if (retained.has(account.accountId)) continue;
         stopSyncLane(account.accountId);
         idleCatchUpGates.delete(account.accountId);
         forgetRemoteSearches(account.accountId);
         await store.purgeAccount(account.accountId);
-        purged = true;
+        purgedAccountIds.push(account.accountId);
       }
-      if (purged) await queries.refreshAll();
+      if (purgedAccountIds.length > 0) {
+        await queries.refreshAccounts(purgedAccountIds);
+      }
     },
     inspect() {
       return store.inspect();
@@ -510,7 +520,7 @@ export function createMailEngine(input: {
             result,
           });
           if (settled.status === "committed") noteSettledMessages(result);
-          await queries.refreshAll();
+          await queries.refreshAccount(work.operation.key.accountId);
           continue;
         }
         if (work.kind === "inspect") {
@@ -525,7 +535,7 @@ export function createMailEngine(input: {
             result,
           });
           if (settled.status === "committed") noteSettledMessages(result);
-          await queries.refreshAll();
+          await queries.refreshAccount(work.operation.key.accountId);
           continue;
         }
         if (work.kind === "prepare") {
@@ -559,7 +569,7 @@ export function createMailEngine(input: {
               session: work.session,
               code: "conversation_not_found",
             });
-            await queries.refreshAll();
+            await queries.refreshAccount(work.accountId);
             continue;
           }
           if (
@@ -574,7 +584,7 @@ export function createMailEngine(input: {
                 session: work.session,
                 code: "membership_unsupported",
               });
-              await queries.refreshAll();
+              await queries.refreshAccount(work.accountId);
             } else {
               await store.deferPreparation({
                 accountId: work.accountId,
@@ -604,7 +614,7 @@ export function createMailEngine(input: {
               });
             }
           }
-          await queries.refreshAll();
+          await queries.refreshAccount(work.accountId);
           continue;
         }
         if (work.kind === "hydrate") {
@@ -625,7 +635,9 @@ export function createMailEngine(input: {
             })
             .catch(async (error) => {
               updateSearchHydration(work.keys, "error");
-              await queries.refreshAll();
+              await queries.refreshAccounts(
+                work.keys.map((key) => key.accountId),
+              );
               throw error;
             });
           if (hydrated.status === "ok") {
@@ -651,7 +663,9 @@ export function createMailEngine(input: {
               "ready",
             );
             updateSearchHydration(unavailableKeys, "error");
-            await queries.refreshAll();
+            await queries.refreshAccounts(
+              work.keys.map((key) => key.accountId),
+            );
             for (const jobId of work.jobIds ?? [work.jobId])
               await store.completeJob({ jobId, attemptId: work.attemptId });
           } else if (
@@ -659,7 +673,9 @@ export function createMailEngine(input: {
             hydrated.reason === "unavailable"
           ) {
             updateSearchHydration(work.keys, "error");
-            await queries.refreshAll();
+            await queries.refreshAccounts(
+              work.keys.map((key) => key.accountId),
+            );
           }
           continue;
         }
@@ -682,7 +698,7 @@ export function createMailEngine(input: {
                 jobId: work.jobId,
                 attemptId: work.attemptId,
               });
-              await queries.refreshAll();
+              await queries.refreshAccount(work.accountId);
               throw error;
             });
           const failed =
@@ -709,7 +725,7 @@ export function createMailEngine(input: {
                     jobId: work.jobId,
                     attemptId: work.attemptId,
                   });
-                  await queries.refreshAll();
+                  await queries.refreshAccount(work.accountId);
                   throw error;
                 });
             }
@@ -730,7 +746,7 @@ export function createMailEngine(input: {
                 searched.status === "ok" ? searched.value.nextPage : null,
             });
           }
-          await queries.refreshAll();
+          await queries.refreshAccount(work.accountId);
           continue;
         }
         const readFence = openChangeRead();
@@ -750,7 +766,10 @@ export function createMailEngine(input: {
               bodies: page.bodies,
             });
             if (applied.status === "committed") {
-              await queries.refreshAll();
+              await queries.refreshAccount(
+                work.session.accountId,
+                changedConversationScope(page.changes, page.bodies),
+              );
               await noteConnection(work.session.accountId, "ok");
               notifySyncPageCommitted(page);
             }
@@ -857,7 +876,7 @@ export function createMailEngine(input: {
       })
       .catch(async () => {
         search.failed = true;
-        await queries.refreshAll();
+        await queries.refreshAccount(search.accountId);
       });
   }
 
@@ -1038,7 +1057,7 @@ export function createMailEngine(input: {
         errorCode: null,
       };
     }
-    await queries.refreshAll();
+    await queries.refreshAccount(input.session.accountId);
   }
 
   // Each account syncs in its own lane, so a slow account or a slow request
@@ -1219,7 +1238,7 @@ export function createMailEngine(input: {
         session,
         scopeIds: discoveredScopes.map((scope) => scope.id),
       });
-      if (addedScopes) await queries.refreshAll();
+      if (addedScopes) await queries.refreshAccount(session.accountId);
     }
     const streamsById = new Map(
       account.streams.map((stream) => [stream.streamId, stream]),
@@ -1474,7 +1493,10 @@ export function createMailEngine(input: {
             (idleGate.streamBacklogPages.get(stream.streamId) ?? 0) + 1;
           idleGate.streamBacklogPages.set(stream.streamId, backlogPages);
         }
-        await queries.refreshAll();
+        await queries.refreshAccount(
+          session.accountId,
+          changedConversationScope(page.changes, page.bodies),
+        );
         await noteConnection(session.accountId, "ok");
         notifySyncPageCommitted(page);
         // Asked again on every later page until it lands, so a failed or
@@ -1614,7 +1636,10 @@ export function createMailEngine(input: {
         // A stopped lane may have been replaced, and its late result must not
         // mark a newer backlog as already shown.
         if (!signal.aborted) idleGate.newestPageIngested.add(position.streamId);
-        await queries.refreshAll();
+        await queries.refreshAccount(
+          session.accountId,
+          changedConversationScope(page.changes, page.bodies),
+        );
       }
     } finally {
       closeChangeRead(readFence);
@@ -1830,7 +1855,7 @@ export function createMailEngine(input: {
         payload: entry.payload,
       })),
     });
-    await queries.refreshAll();
+    await queries.refreshAccount(account.accountId);
     return page.page.nextCursor !== (account.assistantCursor ?? null);
   }
 
@@ -1870,7 +1895,7 @@ export function createMailEngine(input: {
     const connection = CONNECTION_BY_SOURCE_STATUS[status];
     if (!connection) return;
     if (await store.recordConnection({ accountId, connection })) {
-      await queries.refreshAll();
+      await queries.refreshAccount(accountId);
     }
   }
 }
@@ -1961,6 +1986,27 @@ function defaultRandomId(): string {
   throw new Error(
     "HostRuntime.randomId is required when crypto.randomUUID is unavailable",
   );
+}
+
+function changedConversationScope(
+  changes: readonly ProviderChange[],
+  bodies?: readonly { key: MessageKey }[],
+): { conversationIds: ReadonlySet<string> } | undefined {
+  const conversationIds = new Set<string>();
+  const coveredMessageIds = new Set<string>();
+  for (const change of changes) {
+    if (change.kind !== "message_patch" || !change.reference.conversationId) {
+      return;
+    }
+    conversationIds.add(change.reference.conversationId);
+    coveredMessageIds.add(change.key.messageId);
+  }
+  if (bodies) {
+    for (const body of bodies) {
+      if (!coveredMessageIds.has(body.key.messageId)) return;
+    }
+  }
+  return { conversationIds };
 }
 
 function changedMessageKey(change: ProviderChange): MessageKey[] {

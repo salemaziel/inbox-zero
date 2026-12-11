@@ -15,12 +15,19 @@ export function createQueryRegistry() {
     observe<T>(
       key: string,
       load: () => Promise<{ revision: LocalRevision; data: T }>,
+      accountIds?: readonly string[],
+      conversationId?: string,
     ): QueryHandle<T> {
       let group = groups.get(key) as QueryGroup<T> | undefined;
       if (!group) {
-        group = createGroup(load, () => {
-          if (group && group.handles.size === 0) groups.delete(key);
-        });
+        group = createGroup(
+          load,
+          () => {
+            if (group && group.handles.size === 0) groups.delete(key);
+          },
+          accountIds ? new Set(accountIds) : null,
+          conversationId ?? null,
+        );
         groups.set(key, group as QueryGroup<unknown>);
       }
       return group.observe();
@@ -33,6 +40,49 @@ export function createQueryRegistry() {
         [...groups.entries()]
           .filter(([key]) => key.startsWith(prefix))
           .map(([, group]) => group.refresh()),
+      );
+    },
+    async refreshAccount(
+      accountId: string,
+      options?: { conversationIds?: ReadonlySet<string> },
+    ) {
+      const conversationIds = options?.conversationIds;
+      await Promise.all(
+        [...groups.values()]
+          .filter(
+            (group) =>
+              (group.accountIds === null || group.accountIds.has(accountId)) &&
+              (!conversationIds ||
+                group.conversationId === null ||
+                conversationIds.has(group.conversationId)),
+          )
+          .map((group) => group.refresh()),
+      );
+    },
+    async refreshAccounts(
+      accountIds: Iterable<string>,
+      options?: { conversationIds?: ReadonlySet<string> },
+    ) {
+      const target = new Set(accountIds);
+      if (target.size === 0) return;
+      const conversationIds = options?.conversationIds;
+      await Promise.all(
+        [...groups.values()]
+          .filter((group) => {
+            if (
+              conversationIds &&
+              group.conversationId !== null &&
+              !conversationIds.has(group.conversationId)
+            ) {
+              return false;
+            }
+            if (group.accountIds === null) return true;
+            for (const id of target) {
+              if (group.accountIds.has(id)) return true;
+            }
+            return false;
+          })
+          .map((group) => group.refresh()),
       );
     },
     async refreshAll() {
@@ -54,6 +104,8 @@ export function mailboxCountsQueryKey(query: MailboxCountsQuery): string {
 }
 
 type QueryGroup<T> = {
+  accountIds: ReadonlySet<string> | null;
+  conversationId: string | null;
   handles: Set<MutableHandle<T>>;
   observe(): QueryHandle<T>;
   refresh(): Promise<void>;
@@ -70,6 +122,8 @@ type MutableHandle<T> = {
 function createGroup<T>(
   load: () => Promise<{ revision: LocalRevision; data: T }>,
   onEmpty: () => void,
+  accountIds: ReadonlySet<string> | null,
+  conversationId: string | null,
 ): QueryGroup<T> {
   const handles = new Set<MutableHandle<T>>();
   let latestRead = 0;
@@ -146,6 +200,8 @@ function createGroup<T>(
   }
 
   return {
+    accountIds,
+    conversationId,
     handles,
     observe() {
       const handle = createHandle<T>(settled);

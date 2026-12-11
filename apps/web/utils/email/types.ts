@@ -300,9 +300,13 @@ export interface EmailProvider {
   getForwardingAddresses(): Promise<string[]>;
   getInboxMessages(maxResults?: number): Promise<ParsedMessage[]>;
   getInboxStats(): Promise<{ total: number; unread: number }>;
-  getLabelById(labelId: string): Promise<EmailLabel | null>;
+  getLabelById(
+    labelId: string,
+    options?: { throwOnError?: boolean },
+  ): Promise<EmailLabel | null>;
   getLabelByName(name: string): Promise<EmailLabel | null>;
   getLabels(options?: { includeHidden?: boolean }): Promise<EmailLabel[]>;
+  getLabelsByIds?(labelIds: string[]): Promise<Map<string, EmailLabel>>;
   getLatestMessageFromThreadSnapshot(
     thread: Pick<EmailThread, "id" | "messages">,
   ): Promise<ParsedMessage | null>;
@@ -312,6 +316,7 @@ export interface EmailProvider {
     cursor?: string;
     folderId?: string;
     limit: number;
+    includeBodies?: boolean;
     signal?: AbortSignal;
   }): Promise<MailboxSyncPage>;
   getMessage(

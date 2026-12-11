@@ -230,12 +230,6 @@ export async function validateWebhookAccount(
 
   const premium = getWebhookAccountPremium(emailAccount);
 
-  const provider = await createEmailProvider({
-    emailAccountId: emailAccount.id,
-    provider: emailAccount.account?.provider,
-    logger,
-  });
-
   if (!premium) {
     logger.info("Account not premium", {
       lemonSqueezyRenewsAt: emailAccount.user.premium?.lemonSqueezyRenewsAt,
@@ -243,6 +237,11 @@ export async function validateWebhookAccount(
       appleRevokedAt: emailAccount.user.premium?.appleRevokedAt,
       stripeSubscriptionStatus:
         emailAccount.user.premium?.stripeSubscriptionStatus,
+    });
+    const provider = await createEmailProvider({
+      emailAccountId: emailAccount.id,
+      provider: emailAccount.account?.provider,
+      logger,
     });
     await unwatchEmails({
       emailAccountId: emailAccount.id,
@@ -260,6 +259,11 @@ export async function validateWebhookAccount(
     logger.info("Does not have ai access - unwatching", {
       tier,
       hasApiKey: !!emailAccount.user.aiApiKey,
+    });
+    const provider = await createEmailProvider({
+      emailAccountId: emailAccount.id,
+      provider: emailAccount.account?.provider,
+      logger,
     });
     await unwatchEmails({
       emailAccountId: emailAccount.id,
