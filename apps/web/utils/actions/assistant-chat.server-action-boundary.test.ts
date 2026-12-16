@@ -16,5 +16,6 @@ describe("assistant chat server action boundary", () => {
     expect(actions).not.toHaveProperty("confirmAssistantEmailActionForAccount");
     expect(actions).not.toHaveProperty("confirmAssistantCreateRuleForAccount");
     expect(actions).not.toHaveProperty("confirmAssistantSaveMemoryForAccount");
-  });
+    // Importing the whole action module can take over the default 5s.
+  }, 30_000);
 });

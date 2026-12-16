@@ -239,7 +239,7 @@ describe("email utils", () => {
       [
         "address surrounded by punctuation after a malformed token",
         "Contact invalid@@example.com (hello@example.com).",
-        "hello@example.com",
+        "",
       ],
       ["plain Gmail address", "john.doe@gmail.com", "john.doe@gmail.com"],
       ["two angle-addrs", "Hacker <fake@email.com> <real@email.com>", ""],
@@ -414,7 +414,8 @@ describe("email utils", () => {
       const start = process.cpuUsage();
       const address = extractEmailAddress(header);
       const elapsed = process.cpuUsage(start);
-      expect(address).toBe("hello@example.com");
+      // Text that isn't a single mailbox is ambiguous, so nothing is picked out.
+      expect(address).toBe("");
       expect(elapsed.user + elapsed.system).toBeLessThan(500_000);
     });
 
