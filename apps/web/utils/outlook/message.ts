@@ -1,4 +1,8 @@
 import type { ProviderMailboxSearch } from "@/utils/email/types";
+import {
+  extractHtmlContentIds,
+  isEmbeddedInlineAttachment,
+} from "@/utils/attachments/inline";
 import { CALENDAR_INVITATION_LIMITS } from "@/utils/calendar/invitations/constants";
 import { isSameCalendarInvitation } from "@/utils/calendar/invitations/content";
 import { escapeSearchValue } from "@/utils/outlook/search-escape";
@@ -23,8 +27,7 @@ import type { Logger } from "@/utils/logger";
 import { isOutlookThrottlingError } from "@/utils/error";
 import { isMicrosoftEmulationEnabled } from "@/utils/outlook/oauth";
 import {
-  getGraphSkip,
-  isAdvancingGraphNextLink,
+  GraphPagination,
   resolveMicrosoftGraphNextLink,
 } from "@/utils/outlook/page-token";
 
@@ -592,20 +595,10 @@ export async function queryBatchMessages(
         : filteredMessages,
     );
 
-    const candidateNextLink = response["@odata.nextLink"];
-    if (
-      candidateNextLink &&
-      !isAdvancingGraphNextLink(nextLink, candidateNextLink)
-    ) {
-      // Following a link that repeats the current page would page forever.
-      logger.warn("Stopping Outlook pagination on a non-advancing next link", {
-        skip: getGraphSkip(nextLink),
-        nextSkip: getGraphSkip(candidateNextLink),
-      });
-      return { messages, nextPageToken: undefined };
-    }
-
-    return { messages, nextPageToken: candidateNextLink };
+    return {
+      messages,
+      nextPageToken: nextMessagePage(nextLink, response, logger),
+    };
   }
 
   const rawSearchQuery = options.mailboxSearch
@@ -675,7 +668,7 @@ export async function queryBatchMessages(
       await normalizeOutlookSearchIds(client, filteredMessages, logger),
     );
 
-    nextPageToken = response["@odata.nextLink"];
+    nextPageToken = nextMessagePage(nextLink, response, logger);
 
     logger.info("Search results", {
       totalFound: response.value.length,
@@ -729,7 +722,7 @@ export async function queryBatchMessages(
       await withMicrosoftGraphRetry(() => request.get(), logger);
     const messages = await parseMessages(response.value);
 
-    nextPageToken = response["@odata.nextLink"];
+    nextPageToken = nextMessagePage(nextLink, response, logger);
 
     logger.info("Filter results", {
       messageCount: messages.length,
@@ -783,7 +776,10 @@ export async function queryMessagesWithFilters(
       folderIds,
       categoryMap,
     );
-    return { messages, nextPageToken: response["@odata.nextLink"] };
+    return {
+      messages,
+      nextPageToken: nextMessagePage(nextLink, response, logger),
+    };
   }
 
   const inboxFolderId = folderIds.inbox;
@@ -837,7 +833,10 @@ export async function queryMessagesWithFilters(
     categoryMap,
   );
 
-  return { messages, nextPageToken: response["@odata.nextLink"] };
+  return {
+    messages,
+    nextPageToken: nextMessagePage(nextLink, response, logger),
+  };
 }
 
 async function convertMessages(
@@ -883,7 +882,10 @@ export async function queryMessagesWithAttachments(
     });
 
     const messages = await convertMessages(sortedMessages, {}, categoryMap);
-    return { messages, nextPageToken: response["@odata.nextLink"] };
+    return {
+      messages,
+      nextPageToken: nextMessagePage(nextLink, response, logger),
+    };
   }
 
   // Build request with hasAttachments filter
@@ -912,7 +914,7 @@ export async function queryMessagesWithAttachments(
 
   return {
     messages,
-    nextPageToken: response["@odata.nextLink"],
+    nextPageToken: nextMessagePage(nextLink, response, logger),
   };
 }
 
@@ -1012,9 +1014,12 @@ export async function getMessages(
   logger: Logger,
 ) {
   const top = options.maxResults || 20;
-  let request = createMessagesRequest(client).top(top);
+  const nextLink = resolveMicrosoftGraphNextLink(options.pageToken);
+  let request = nextLink
+    ? client.getClient().api(nextLink)
+    : createMessagesRequest(client).top(top);
 
-  if (options.query) {
+  if (!nextLink && options.query) {
     request = request.filter(
       encodeODataFilter(
         `contains(subject, '${escapeODataString(options.query)}')`,
@@ -1037,7 +1042,7 @@ export async function getMessages(
 
   return {
     messages,
-    nextPageToken: response["@odata.nextLink"],
+    nextPageToken: nextMessagePage(nextLink, response, logger),
   };
 }
 
@@ -1134,6 +1139,13 @@ export function convertMessage(
     labelIds,
   }));
 
+  const textPlain = bodyType === "text" ? bodyContent : undefined;
+  const textHtml = bodyType === "html" ? bodyContent : undefined;
+  const { attachments, inline } = partitionOutlookAttachments(
+    message.attachments,
+    { html: textHtml, text: textPlain },
+  );
+
   return {
     isMeetingInvitation:
       "@odata.type" in message &&
@@ -1144,8 +1156,8 @@ export function convertMessage(
     threadId: message.conversationId || "",
     externalUrl: message.webLink || undefined,
     snippet: message.bodyPreview || "",
-    textPlain: bodyType === "text" ? bodyContent : undefined,
-    textHtml: bodyType === "html" ? bodyContent : undefined,
+    textPlain,
+    textHtml,
     bodyContentType: bodyType,
     headers: {
       from:
@@ -1175,9 +1187,10 @@ export function convertMessage(
     parentFolderType,
     internalDate: date,
     historyId: "",
-    inline: convertInlineAttachments(message.attachments),
-    attachments: convertAttachments(message.attachments),
-    hasAttachment: message.hasAttachments ?? undefined,
+    inline,
+    attachments,
+    hasAttachment:
+      (attachments?.length ?? 0) > 0 || (message.hasAttachments ?? undefined),
     conversationIndex: message.conversationIndex,
     rawRecipients: {
       from: message.from,
@@ -1213,55 +1226,64 @@ function normalizeInboxSection(value: unknown): ParsedMessage["inboxSection"] {
   return value === "focused" || value === "other" ? value : null;
 }
 
-function convertAttachments(
+function partitionOutlookAttachments(
   graphAttachments: GraphAttachment[] | undefined | null,
-): Attachment[] | undefined {
+  body: { html?: string; text?: string },
+): {
+  attachments: Attachment[] | undefined;
+  inline: ParsedMessage["inline"];
+} {
   if (!graphAttachments || graphAttachments.length === 0) {
-    return;
+    return { attachments: undefined, inline: [] };
   }
 
-  return graphAttachments
-    .filter((attachment) => !attachment.isInline)
-    .map((attachment) => ({
+  let htmlContentIds: Set<string> | undefined;
+  const attachments: Attachment[] = [];
+  const inline: ParsedMessage["inline"] = [];
+
+  for (const attachment of graphAttachments) {
+    const contentId =
+      ("contentId" in attachment && typeof attachment.contentId === "string"
+        ? attachment.contentId
+        : undefined) || "";
+    const mimeType = attachment.contentType || "application/octet-stream";
+    const parsed: Attachment = {
       filename: attachment.name || "",
-      mimeType: attachment.contentType || "application/octet-stream",
+      mimeType,
       size: attachment.size || 0,
       attachmentId: attachment.id || "",
       headers: {
         "content-type": attachment.contentType || "",
+        "content-disposition": attachment.isInline ? "inline" : "attachment",
         "content-description": "",
         "content-transfer-encoding": "",
-        "content-id": "",
+        "content-id": contentId,
       },
-    }));
-}
+    };
+    const isGraphInline = Boolean(attachment.isInline);
+    if (isGraphInline && !htmlContentIds && body.html) {
+      htmlContentIds = extractHtmlContentIds(body.html);
+    }
+    if (
+      isEmbeddedInlineAttachment({
+        inline: isGraphInline,
+        mimeType,
+        contentId,
+        html: body.html,
+        text: body.text,
+        htmlContentIds,
+      })
+    ) {
+      inline.push(parsed);
+    } else {
+      attachments.push(parsed);
+    }
+  }
 
-function convertInlineAttachments(
-  graphAttachments: GraphAttachment[] | undefined | null,
-): ParsedMessage["inline"] {
-  if (!graphAttachments) return [];
-
-  return graphAttachments
-    .filter((attachment) => attachment.isInline)
-    .map((attachment) => {
-      const contentId =
-        ("contentId" in attachment && typeof attachment.contentId === "string"
-          ? attachment.contentId
-          : undefined) || "";
-
-      return {
-        filename: attachment.name || "",
-        mimeType: attachment.contentType || "application/octet-stream",
-        size: attachment.size || 0,
-        attachmentId: attachment.id || "",
-        headers: {
-          "content-type": attachment.contentType || "",
-          "content-description": "",
-          "content-transfer-encoding": "",
-          "content-id": contentId,
-        },
-      };
-    });
+  return {
+    attachments: attachments.length ? attachments : undefined,
+    inline,
+  };
 }
 
 function logWellKnownFolderFetchError(
@@ -1386,7 +1408,9 @@ async function getContinuationPage(
       !isNotFoundError(error) ||
       url.searchParams.has("$search") ||
       url.searchParams.has("$skiptoken") ||
-      !(skip >= 0) ||
+      !Number.isSafeInteger(skip) ||
+      !Number.isSafeInteger(skip + top) ||
+      skip < 0 ||
       !(top > 0 && top <= MAX_CONTINUATION_PAGE_SIZE)
     )
       throw error;
@@ -1400,7 +1424,7 @@ async function getContinuationPage(
       try {
         const single = await getPage(url.toString());
         messages.push(...single.value);
-        hasMore = Boolean(single["@odata.nextLink"]);
+        hasMore = Boolean(nextMessagePage(url.toString(), single, logger));
       } catch (singleError) {
         if (!isNotFoundError(singleError)) throw singleError;
         unreadableCount++;
@@ -1419,4 +1443,17 @@ async function getContinuationPage(
     url.searchParams.set("$skip", String(skip + top));
     return { value: messages, "@odata.nextLink": url.toString() };
   }
+}
+
+function nextMessagePage(
+  current: string | null,
+  response: MessagesPage,
+  logger: Logger,
+) {
+  const candidate = response["@odata.nextLink"];
+  if (!candidate) return;
+  const next = new GraphPagination(current ?? undefined).next(candidate);
+  if (!next)
+    logger.warn("Stopping Outlook pagination on a non-advancing next link");
+  return next;
 }

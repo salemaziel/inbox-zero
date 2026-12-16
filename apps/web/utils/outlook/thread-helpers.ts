@@ -5,7 +5,7 @@ import {
   encodeODataFilter,
   escapeODataString,
 } from "@/utils/outlook/odata-escape";
-import { resolveMicrosoftGraphNextLink } from "@/utils/outlook/page-token";
+import { GraphPagination } from "@/utils/outlook/page-token";
 import { withMicrosoftGraphRetry } from "@/utils/outlook/retry";
 
 const OUTLOOK_THREAD_WRITE_CONCURRENCY = 3;
@@ -100,7 +100,7 @@ export async function listThreadMessages<TMessage extends { id: string }>({
   );
 
   const messages = new Map<string, TMessage>();
-  const visitedPages = new Set<string>();
+  const pagination = new GraphPagination();
   let otherConversationCount = 0;
   while (true) {
     for (const message of page.value) {
@@ -118,7 +118,7 @@ export async function listThreadMessages<TMessage extends { id: string }>({
     page = await getNextThreadMessagePage<MessagePage>({
       client,
       nextPageToken,
-      visitedPages,
+      pagination,
       logger,
     });
   }
@@ -235,24 +235,19 @@ export async function processThreadMessagesFallback({
 async function getNextThreadMessagePage<TPage>({
   client,
   nextPageToken,
-  visitedPages,
+  pagination,
   logger,
 }: {
   client: OutlookClient;
   nextPageToken: string;
-  visitedPages: Set<string>;
+  pagination: GraphPagination;
   logger: Logger;
 }): Promise<TPage> {
   try {
-    const nextLink = resolveMicrosoftGraphNextLink(nextPageToken);
-    if (
-      !nextLink ||
-      visitedPages.has(nextLink) ||
-      visitedPages.size >= MAX_THREAD_MESSAGE_PAGES
-    ) {
+    const nextLink = pagination.requireNext(nextPageToken);
+    if (!nextLink || pagination.count > MAX_THREAD_MESSAGE_PAGES) {
       throw new Error("Unable to complete Outlook thread pagination");
     }
-    visitedPages.add(nextLink);
     return await withMicrosoftGraphRetry(
       () => client.getClient().api(nextLink).get(),
       logger,
